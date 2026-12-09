@@ -1,0 +1,83 @@
+name: ICODE Native Lab
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/native-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: icode-native-lab
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Native Windows build and execution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $IsWindows) { throw 'Windows required' }
+          dotnet --info
+          $p = Join-Path $env:RUNNER_TEMP 'icode-probe'
+          dotnet new console --output $p --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Creation failed' }
+          Set-Content (Join-Path $p 'Program.cs') 'if (!OperatingSystem.IsWindows()) return 1; Console.WriteLine("ICODE_WINDOWS_NATIVE_OK"); return 0;'
+          dotnet build $p -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $exe = Get-ChildItem (Join-Path $p 'bin/Release') -Recurse -Filter 'icode-probe.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Executable missing' }
+          Get-FileHash $exe.FullName -Algorithm SHA256
+          & $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Execution failed' }
+          Write-Output "COMMIT=$env:GITHUB_SHA"
+  ios:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Native iOS simulator build install and execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
+          UDID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(x["udid"] for k,v in d["devices"].items() if "iOS" in k for x in v if x["name"].startswith("iPhone") and x.get("isAvailable",True)))' "$RUNNER_TEMP/devices.json")
+          xcrun simctl boot "$UDID" || xcrun simctl list devices booted | grep -F "$UDID"
+          trap 'xcrun simctl shutdown "$UDID" || true' EXIT
+          xcrun simctl bootstatus "$UDID" -b
+          APP="$RUNNER_TEMP/ICODEProbe.app"
+          mkdir -p "$APP"
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import UIKit
+          @objc(Probe) class Probe: UIResponder, UIApplicationDelegate {
+            var window: UIWindow?
+            func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+              let w = UIWindow(frame: UIScreen.main.bounds)
+              w.rootViewController = UIViewController()
+              w.makeKeyAndVisible()
+              window = w
+              let f = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("probe.txt")
+              try? "ICODE_IOS_NATIVE_OK".write(to: f, atomically: true, encoding: .utf8)
+              return true
+            }
+          }
+          UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(Probe.self))
+          SWIFT
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          xcrun --sdk iphonesimulator swiftc -sdk "$SDK" -target "$ARCH-apple-ios17.0-simulator" "$RUNNER_TEMP/main.swift" -o "$APP/ICODEProbe"
+          python3 - "$APP/Info.plist" <<'PY'
+          import plistlib,sys
+          with open(sys.argv[1],'wb') as f: plistlib.dump({'CFBundleIdentifier':'com.icode.syntheticprobe','CFBundleExecutable':'ICODEProbe','CFBundleName':'ICODEProbe','CFBundlePackageType':'APPL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','MinimumOSVersion':'17.0','CFBundleSupportedPlatforms':['iPhoneSimulator'],'UIDeviceFamily':[1,2]},f)
+          PY
+          codesign --force --sign - "$APP"
+          shasum -a 256 "$APP/ICODEProbe"
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" com.icode.syntheticprobe
+          DATA=$(xcrun simctl get_app_container "$UDID" com.icode.syntheticprobe data)
+          for i in $(seq 1 20); do test -f "$DATA/Documents/probe.txt" && break; sleep 1; done
+          grep -Fx ICODE_IOS_NATIVE_OK "$DATA/Documents/probe.txt"
+          echo "COMMIT=$GITHUB_SHA"
